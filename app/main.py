@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-import shutil
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException
@@ -18,29 +17,31 @@ from .models import (
     QuotaResponse,
 )
 from .quota import SpillQuotaManager
+from .residuals import ResidualReaper
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or load_settings()
     quota = SpillQuotaManager(settings.total_spill_bytes)
+    reaper = ResidualReaper(settings, quota)
     manager = JobManager(settings, quota)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        settings.spill_dir.mkdir(parents=True, exist_ok=True)
-        # Remove spill files left behind by a previous crash before serving.
-        for child in settings.spill_dir.iterdir():
-            if child.is_dir():
-                shutil.rmtree(child, ignore_errors=True)
+        # Inventory leftover spill directories from the previous process and
+        # book their bytes against the quota BEFORE accepting traffic.
+        await reaper.startup_scan()
+        reaper_task = reaper.start_background()
 
-        async def reaper():
+        async def reaper_expired():
             while True:
                 await asyncio.sleep(60)
                 await manager.reap_expired()
 
-        reaper_task = asyncio.create_task(reaper())
+        reaper_ttl_task = asyncio.create_task(reaper_expired(), name="job-ttl-reaper")
         yield
-        reaper_task.cancel()
+        reaper_ttl_task.cancel()
+        await reaper.stop()
         # Ask in-flight jobs to stop and wait for their spill cleanup.
         pending = []
         for job in manager.list_jobs():
@@ -51,15 +52,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     pending.append(job.task)
         if pending:
             await asyncio.wait(pending, timeout=15)
+        if not reaper_task.done():
+            reaper_task.cancel()
 
     app = FastAPI(
         title="Gateway slow-request log query",
-        version="1.0.0",
+        version="1.1.0",
         lifespan=lifespan,
     )
     app.state.settings = settings
     app.state.quota = quota
     app.state.manager = manager
+    app.state.residual_reaper = reaper
 
     def get_job_or_404(job_id: str) -> Job:
         job = manager.get(job_id)
@@ -68,7 +72,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return job
 
     def _status_payload(job: Job) -> dict:
-        return job.to_status()
+        payload = job.to_status()
+        if job.status == JobStatus.QUEUED:
+            snapshot = quota.snapshot()
+            if snapshot["grant_paused"]:
+                payload["message"] = (
+                    "queued: new quota grants paused because residual spill "
+                    f"director{'y' if len(snapshot['unreadable_dirs']) == 1 else 'ies'} "
+                    f"cannot be inventoried: {', '.join(snapshot['unreadable_dirs'])}; "
+                    "the reaper retries automatically"
+                )
+            else:
+                queue = [j.id for j in manager.list_jobs() if j.status == JobStatus.QUEUED]
+                if job.id in queue:
+                    position = queue.index(job.id) + 1
+                    payload["message"] = (
+                        f"waiting for spill quota (FIFO position {position}); "
+                        f"available={snapshot['available_bytes']} bytes"
+                    )
+        return payload
 
     # ------------------------------------------------------------- routes
 
@@ -132,7 +154,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/quota", response_model=QuotaResponse)
     async def quota_status() -> dict:
-        return quota.snapshot()
+        snapshot = quota.snapshot()
+        snapshot["residual_reap_interval_seconds"] = settings.residual_reap_interval_seconds
+        return snapshot
 
     return app
 

@@ -25,6 +25,7 @@ from .executor import (
 )
 from .models import JobStatus, TERMINAL_STATES
 from .quota import SpillQuotaManager
+from .residuals import inventory_dir
 
 
 class Job:
@@ -215,12 +216,33 @@ class JobManager:
         finally:
             job.finished_at = dt.datetime.now(dt.timezone.utc)
             job.ctx.detach_connection()
-            # Spill files are removed BEFORE the quota is handed back, so the
-            # pool only ever accounts for disk that is really free.
-            try:
-                await asyncio.to_thread(cleanup_spill_dir, self._spill_dir(job))
-            finally:
+            # Spill files are removed BEFORE the quota lease is handed back, so
+            # the pool only ever accounts for disk that is really free. If the
+            # directory cannot be removed (permission error etc.), book it as
+            # a residual: its measured bytes stay deducted and the reaper keeps
+            # retrying until permissions recover.
+            spill_dir = self._spill_dir(job)
+            if not spill_dir.exists():
+                # Cancelled while queued: the worker never created a dir.
                 await self.quota.release(job.id)
+            else:
+                cleanup_ok, cleanup_error = await asyncio.to_thread(
+                    cleanup_spill_dir, spill_dir
+                )
+                if cleanup_ok:
+                    await self.quota.release(job.id)
+                else:
+                    inventory = await asyncio.to_thread(inventory_dir, spill_dir)
+                    await self.quota.transition_lease_to_residual(
+                        job_id=job.id,
+                        path=str(spill_dir),
+                        size=inventory.bytes,
+                        error=inventory.error or cleanup_error,
+                    )
+                    job.message = (
+                        f"{job.message}; spill dir could not be removed and is "
+                        f"tracked as residual ({cleanup_error})"
+                    )
             if job.status == JobStatus.RUNNING:
                 # Defensive: never leave a job in RUNNING.
                 job.status = JobStatus.FAILED

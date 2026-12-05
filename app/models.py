@@ -84,8 +84,29 @@ class QuotaLease(BaseModel):
     bytes: int
 
 
+class ResidualQuotaEntry(BaseModel):
+    """A leftover spill directory from a previous (crashed/restarted) instance."""
+
+    name: str
+    path: str
+    # Summed file bytes when inventory succeeded; None = usage unreadable.
+    bytes: Optional[int] = None
+    # "counted" (bytes deducted from available) or "unreadable" (grants paused).
+    state: str
+    error: Optional[str] = None
+    cleanup_error: Optional[str] = None
+
+
 class QuotaResponse(BaseModel):
     total_bytes: int
     available_bytes: int
     leased_bytes: int
     leases: list[QuotaLease]
+    # Residual (restart leftover) occupancy, accounted separately from leases.
+    residual_bytes: int = 0
+    residuals: list[ResidualQuotaEntry] = []
+    # Absolute paths of residual directories whose usage could not be read.
+    unreadable_dirs: list[str] = []
+    # True while an unreadable residual exists: new quota grants are paused.
+    grant_paused: bool = False
+    residual_reap_interval_seconds: float = 5.0

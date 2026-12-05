@@ -151,6 +151,15 @@ def run_query(
             pass
 
 
-def cleanup_spill_dir(job_spill_dir: Path) -> None:
-    """Remove a job's spill directory; quota is released only after this."""
-    shutil.rmtree(job_spill_dir, ignore_errors=True)
+def cleanup_spill_dir(job_spill_dir: Path) -> tuple[bool, Optional[str]]:
+    """Remove a job's spill directory.
+
+    Returns ``(True, None)`` on success or ``(False, error)`` if removal
+    failed (e.g. permission error). The caller books the leftover as a
+    residual so its bytes keep being deducted and the reaper retries.
+    """
+    try:
+        shutil.rmtree(job_spill_dir)
+        return True, None
+    except OSError as exc:
+        return False, f"{type(exc).__name__}: {exc}"

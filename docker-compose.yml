@@ -24,6 +24,8 @@ services:
       DUCKDB_THREADS: "2"
       MAX_RESULT_ROWS: "10000"
       JOB_TTL_SECONDS: "3600"
+      # Retry interval for inventorying/removing leftover restart spill dirs.
+      RESIDUAL_REAP_INTERVAL_SECONDS: "5"
     volumes:
       - ./data:/data:ro
       - spill:/spill

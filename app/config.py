@@ -49,6 +49,7 @@ class Settings:
     duckdb_threads: int       # DuckDB threads per query
     max_result_rows: int      # hard cap on rows returned to a client
     job_ttl_seconds: int      # how long finished jobs are kept (0 = forever)
+    residual_reap_interval_seconds: float = 5.0  # leftover spill re-scan/cleanup interval
 
 
 def load_settings() -> Settings:
@@ -60,4 +61,7 @@ def load_settings() -> Settings:
         duckdb_threads=int(os.environ.get("DUCKDB_THREADS", "2")),
         max_result_rows=int(os.environ.get("MAX_RESULT_ROWS", "10000")),
         job_ttl_seconds=int(os.environ.get("JOB_TTL_SECONDS", "3600")),
+        residual_reap_interval_seconds=float(
+            os.environ.get("RESIDUAL_REAP_INTERVAL_SECONDS", "5")
+        ),
     )
